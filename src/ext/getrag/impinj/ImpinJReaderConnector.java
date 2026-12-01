@@ -18,9 +18,11 @@ public class ImpinJReaderConnector {
 	private short[] ids;
 
 	private String ip;
-	private boolean isStart = false;
+	private volatile boolean isStart = false;
 	private ImpinJTagListener listener;
-	private ImpinjReader reader;
+	private volatile ImpinjReader reader;
+    // Accessed only under the connector lifecycle lock.
+    private ImpinjReader pendingDisconnect;
 
 	public String getIp() {
 		return this.ip;
@@ -34,87 +36,129 @@ public class ImpinJReaderConnector {
 		return this.ids;
 	}
 
-	public ImpinJReaderConnector() {
+    public ImpinJReaderConnector() {
+        this(new ImpinJTagListener());
+    }
 
-		this.reader = null;
-		this.listener = null;
-		this.reader = new ImpinjReader();
-		this.listener = new ImpinJTagListener();
-	}
+    public ImpinJReaderConnector(ImpinJTagListener listener) {
+        this.listener = listener;
+    }
 
-	public void connectAndStart() throws Exception {
-		this.ids = RFIDConstants.AntennaIDs;
-		if (!this.reader.isConnected()) {
-			this.reader.connect(this.ip);
-			if (this.reader.isConnected()) {
-				Settings settings = this.reader.queryDefaultSettings();
-				ReportConfig report = settings.getReport();
-				report.setIncludeAntennaPortNumber(true);
-				report.setMode(ReportMode.Individual);
-				AntennaConfigGroup antennas = settings.getAntennas();
-				antennas.disableAll();
-				antennas.enableById(this.ids);
-				short[] sArr = this.ids;
-				for (short antennaID : sArr) {
-					antennas.getAntenna(Short.valueOf(antennaID)).setIsMaxRxSensitivity(true);
-					antennas.getAntenna(Short.valueOf(antennaID)).setIsMaxTxPower(true);
-				}
-				settings.setSearchMode(SearchMode.DualTarget);
-				settings.setReaderMode(ReaderMode.AutoSetDenseReader);
-				this.reader.setTagReportListener(this.listener);
-				this.reader.applySettings(settings);
-				this.reader.start();
-				this.isStart = true;
-			}
-		}
-	}
+    // An explicit start also recovers a connected but stalled reader.
+    public synchronized void connectAndStart() throws Exception {
+        startReader(this.ip, RFIDConstants.AntennaIDs);
+    }
 
-	public void connectAndStart(String ip, short[] antennaIDs) {
-		try {
-			if (!this.reader.isConnected()) {
-				this.reader.connect(ip);
-				if (this.reader.isConnected()) {
-					Settings settings = this.reader.queryDefaultSettings();
-					ReportConfig report = settings.getReport();
-					report.setIncludeAntennaPortNumber(true);
-					report.setMode(ReportMode.Individual);
-					AntennaConfigGroup antennas = settings.getAntennas();
-					antennas.disableAll();
-					antennas.enableById(antennaIDs);
-					for (short antennaID : antennaIDs) {
-						antennas.getAntenna(Short.valueOf(antennaID)).setIsMaxRxSensitivity(true);
-						antennas.getAntenna(Short.valueOf(antennaID)).setIsMaxTxPower(true);
-					}
-					settings.setSearchMode(SearchMode.DualTarget);
-					settings.setReaderMode(ReaderMode.AutoSetDenseReader);
-					this.reader.setTagReportListener(this.listener);
-					this.reader.applySettings(settings);
-					this.reader.start();
-					this.isStart = true;
-				}
-			}
-		} catch (OctaneSdkException e) {
-			e.printStackTrace();
-		}
-	}
+    public synchronized void connectAndStart(String ip, short[] antennaIDs) {
+        try {
+            startReader(ip, antennaIDs);
+        } catch (Exception e) {
+            throw new IllegalStateException("Unable to start reader " + ip, e);
+        }
+    }
 
-	public void stopAndDisconnect() {
-		try {
-			ImpinjReader impinjReader = this.reader;
-			if (impinjReader != null) {
-				if (this.isStart) {
-					impinjReader.removeTagReportListener();
-					impinjReader.stop();
-					this.isStart = false;
-				}
-				if (this.reader.isConnected()) {
-					this.reader.disconnect();
-				}
-			}
-		} catch (OctaneSdkException e) {
-			e.printStackTrace();
-		}
-	}
+    ImpinjReader createReader() {
+        return new ImpinjReader();
+    }
+
+    private void startReader(String address, short[] antennaIDs) throws Exception {
+        if (address == null || address.trim().isEmpty()
+                || antennaIDs == null || antennaIDs.length == 0) {
+            throw new IllegalArgumentException("Reader address and antennas are required");
+        }
+        stopAndDisconnect();
+        this.ip = address;
+        this.ids = antennaIDs.clone();
+        final ImpinjReader candidate = createReader();
+        this.reader = candidate;
+        candidate.setConnectionLostListener(source -> {
+            if (this.reader == source) {
+                this.isStart = false;
+            }
+        });
+        candidate.setReaderStopListener((source, event) -> {
+            if (this.reader == source) {
+                this.isStart = false;
+            }
+        });
+        try {
+            candidate.connect(address);
+            Settings settings = candidate.queryDefaultSettings();
+            ReportConfig report = settings.getReport();
+            report.setIncludeAntennaPortNumber(true);
+            report.setMode(ReportMode.Individual);
+            AntennaConfigGroup antennas = settings.getAntennas();
+            antennas.disableAll();
+            antennas.enableById(this.ids);
+            for (short antennaID : this.ids) {
+                antennas.getAntenna(Short.valueOf(antennaID)).setIsMaxRxSensitivity(true);
+                antennas.getAntenna(Short.valueOf(antennaID)).setIsMaxTxPower(true);
+            }
+            settings.setSearchMode(SearchMode.DualTarget);
+            settings.setReaderMode(ReaderMode.AutoSetDenseReader);
+            candidate.setTagReportListener((source, tags) -> {
+                if (this.reader == source) {
+                    this.listener.onTagReported(source, tags);
+                }
+            });
+            candidate.applySettings(settings);
+            candidate.start();
+            this.isStart = candidate.isConnected();
+        } catch (Exception e) {
+            try {
+                stopAndDisconnect();
+            } catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
+            throw e;
+        }
+    }
+
+    public synchronized void stopAndDisconnect() {
+        ImpinjReader previous = this.reader != null ? this.reader : this.pendingDisconnect;
+        // Invalidate callbacks before making SDK calls. Do not clear event deduplication.
+        this.reader = null;
+        this.isStart = false;
+        if (previous == null) {
+            return;
+        }
+        this.pendingDisconnect = previous;
+        Exception preparationFailure = null;
+        try {
+            previous.removeTagReportListener();
+        } catch (RuntimeException e) {
+            preparationFailure = e;
+        }
+        try {
+            // The local started flag may be stale; stop any connected reader.
+            if (previous.isConnected()) {
+                previous.stop();
+            }
+        } catch (OctaneSdkException | RuntimeException e) {
+            if (preparationFailure == null) {
+                preparationFailure = e;
+            } else {
+                preparationFailure.addSuppressed(e);
+            }
+        } finally {
+            try {
+                // Attempt even if listener removal, connection check or stop failed.
+                previous.disconnect();
+                this.pendingDisconnect = null;
+            } catch (RuntimeException e) {
+                if (preparationFailure != null) {
+                    e.addSuppressed(preparationFailure);
+                }
+                // Keep the old object for retry; never expose it as the active reader.
+                throw new IllegalStateException("Unable to disconnect reader " + this.ip, e);
+            }
+        }
+        if (preparationFailure != null) {
+            org.slf4j.LoggerFactory.getLogger(ImpinJReaderConnector.class)
+                    .warn("Reader stop encountered an error; connection disconnected: " + this.ip,
+                            preparationFailure);
+        }
+    }
 
 	public Set<String> getTagsOnce() {
 		Set<String> tags = new HashSet<>();
@@ -136,7 +180,7 @@ public class ImpinJReaderConnector {
 	}
 
 	public boolean isStart() {
-		return this.isStart;
+		return this.isStart && isConnected();
 	}
 
 	public boolean isConnected() {

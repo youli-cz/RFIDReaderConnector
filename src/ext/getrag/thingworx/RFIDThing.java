@@ -2,6 +2,10 @@ package ext.getrag.thingworx;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicLong;
+import ext.getrag.impinj.ImpinJTagListener;
 
 import org.joda.time.DateTime;
 import org.slf4j.Logger;
@@ -33,6 +37,8 @@ import ext.getrag.thingmagic.TMReaderConnector;
 		@ThingworxEventDefinition(category = "RFID", dataShape = "RFIDTags", description = "ImpinJ Reader Receive Tags", isInvocable = true, isPropertyEvent = false, name = "ImpinJTagsReceive") })
 public class RFIDThing extends VirtualThing implements Runnable {
 	private ImpinJReaderConnector impinjConnector;
+    private final AtomicLong rejectedTags = new AtomicLong();
+    private final BlockingQueue<String> pendingTags = new ArrayBlockingQueue<>(1024);
 
 	/* renamed from: ip */
 	private String ip;
@@ -65,7 +71,7 @@ public class RFIDThing extends VirtualThing implements Runnable {
 		logger.info("Begin to new Infotable ImpinJTags-----------------");
 		
 		try {
-			ImpinJReaderConnector impinJReaderConnector = new ImpinJReaderConnector();
+			ImpinJReaderConnector impinJReaderConnector = new ImpinJReaderConnector(new ImpinJTagListener(this::enqueueTag));
 			impinJReaderConnector.setIp(ip);
 			this.impinjConnector = impinJReaderConnector;
 			
@@ -142,38 +148,61 @@ public class RFIDThing extends VirtualThing implements Runnable {
 //					this.impinjConnector.connectAndStart();
 //					System.out.println("Auto connect impinj gateway ip[" + this.ip + "]");
 //				}
-				impinJReaderConnector = new ImpinJReaderConnector();
+				impinJReaderConnector = new ImpinJReaderConnector(new ImpinJTagListener(this::enqueueTag));
 				impinJReaderConnector.setIp(ip);
+                this.impinjConnector = impinJReaderConnector;
 			}
 		} catch (Exception e) {
 			logger.info("failed:" + e.getMessage());
 			e.printStackTrace();
 		}
+        drainTagEvents();
 		super.updateSubscribedProperties(15000);
 		super.updateSubscribedEvents(60000);
 	}
 
-	public void tagReceived(String epc) {
-		ValueCollection eventInfo = new ValueCollection();
-		try {
-			logger.info("感应到标签:" + epc);
-			eventInfo.SetStringValue("EPC", epc);
-			eventInfo.SetStringValue("IP", this.ip);
-			this.queueEvent("ImpinJTagsReceive", DateTime.now(), eventInfo);
-			super.updateSubscribedProperties(15000);
-			super.updateSubscribedEvents(60000);
-		} catch (Exception e) {
-			// TODO Auto-generated catch block
-			e.printStackTrace();
-		}
-	}
+    // Called by the reader callback: no network operations here.
+    public boolean enqueueTag(String epc) {
+        boolean accepted = pendingTags.offer(epc);
+        if (!accepted) {
+            rejectedTags.incrementAndGet();
+        }
+        return accepted;
+    }
+
+    public void tagReceived(String epc) {
+        enqueueTag(epc);
+    }
+
+    private synchronized void drainTagEvents() {
+        long rejected = rejectedTags.getAndSet(0);
+        if (rejected > 0) {
+            logger.warn("RFID event queue full: {} reports rejected; retry on next observation", rejected);
+        }
+        for (int i = 0; i < 100; i++) {
+            String epc = pendingTags.peek();
+            if (epc == null) {
+                return;
+            }
+            try {
+                ValueCollection eventInfo = new ValueCollection();
+                eventInfo.SetStringValue("EPC", epc);
+                eventInfo.SetStringValue("IP", this.ip);
+                this.queueEvent("ImpinJTagsReceive", DateTime.now(), eventInfo);
+                pendingTags.poll();
+            } catch (Exception e) {
+                logger.error("Unable to queue RFID event for " + epc, e);
+                return; // Retain the head for the next scan.
+            }
+        }
+    }
 
 	@ThingworxServiceResult(baseType = "STRING", description = "Result", name = "result")
 	@ThingworxServiceDefinition(description = "Connect And Start ImpinJ Reader", name = "ConnectAndStartImpinJReader")
 	public String ConnectAndStartImpinJReader() {
 		try {
 			ImpinJReaderConnector impinJReaderConnector = this.impinjConnector;
-			if (impinJReaderConnector == null || impinJReaderConnector.isConnected()) {
+			if (impinJReaderConnector == null) {
 				return "连接为空!";
 			}
 			this.impinjConnector.connectAndStart();
