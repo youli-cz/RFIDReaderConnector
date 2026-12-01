@@ -1,0 +1,15 @@
+# 编译输出
+/bin/
+*.class
+
+# 日志
+/log/
+*.log
+
+# 临时文件
+*.tmp
+*.bak
+
+# 系统文件
+Thumbs.db
+.DS_Store
