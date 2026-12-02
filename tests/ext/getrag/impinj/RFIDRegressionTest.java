@@ -51,11 +51,12 @@ public class RFIDRegressionTest {
         first.failStop = true;
         connector.connectAndStart();
         check(first.disconnected, "Disconnect even when stop throws");
-        check(first.getTagReportListener() == null, "Detach stale callback");
-        check(connector.latest != first && connector.isStart(),
-                "Explicit start must recover an already connected reader");
+        check(first.getTagReportListener() != null, "Reattach callback after reconnect");
+        check(connector.latest == first && connector.isStart(),
+                "Explicit start must reconnect without creating another SDK message thread");
         connector.stopAndDisconnect();
         check(!connector.isStart() && !connector.isConnected(), "Clear stopped state");
+        check(first.getTagReportListener() == null, "Detach callback when stopped");
         connector.stopAndDisconnect();
         connector.connectAndStart();
         FakeReader removalFailure = connector.latest;
@@ -76,7 +77,7 @@ public class RFIDRegressionTest {
         connector.connectAndStart();
         check(disconnectFailure.disconnected, "Retry pending disconnect before reconnecting");
         connector.stopAndDisconnect();
-        connector.failNextStart = true;
+        connector.latest.failStart = true;
         try {
             connector.connectAndStart();
             throw new AssertionError("Start failure must propagate");
@@ -84,7 +85,7 @@ public class RFIDRegressionTest {
             check(connector.latest.disconnected && !connector.isStart(),
                     "Failed startup must clean up connection and state");
         }
-        connector.failNextDisconnect = true;
+        connector.latest.failDisconnect = true;
         try {
             connector.connectAndStart();
             throw new AssertionError("Start failure must propagate despite cleanup failure");
@@ -98,13 +99,9 @@ public class RFIDRegressionTest {
 
     static class TestConnector extends ImpinJReaderConnector {
         FakeReader latest;
-        boolean failNextStart;
-        boolean failNextDisconnect;
         TestConnector(ImpinJTagListener listener) { super(listener); }
         @Override ImpinjReader createReader() {
             latest = new FakeReader();
-            latest.failStart = failNextStart;
-            latest.failDisconnect = failNextDisconnect;
             return latest;
         }
     }
@@ -127,7 +124,7 @@ public class RFIDRegressionTest {
             if (failStart) throw new TestException();
         }
         @Override public void stop() throws OctaneSdkException {
-            if (failStop) throw new TestException();
+            if (failStop) { failStop = false; throw new TestException(); }
         }
         @Override public void removeTagReportListener() {
             if (failRemoval) {

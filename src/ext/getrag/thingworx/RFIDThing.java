@@ -166,6 +166,8 @@ public class RFIDThing extends VirtualThing implements Runnable {
         boolean accepted = pendingTags.offer(epc);
         if (!accepted) {
             rejectedTags.incrementAndGet();
+        } else {
+            logger.debug("RFID tag accepted into local queue: IP={}, EPC={}", this.ip, epc);
         }
         return accepted;
     }
@@ -190,6 +192,7 @@ public class RFIDThing extends VirtualThing implements Runnable {
                 eventInfo.SetStringValue("IP", this.ip);
                 this.queueEvent("ImpinJTagsReceive", DateTime.now(), eventInfo);
                 pendingTags.poll();
+                logger.info("感应到标签，事件已加入ThingWorx队列: IP={}, EPC={}", this.ip, epc);
             } catch (Exception e) {
                 logger.error("Unable to queue RFID event for " + epc, e);
                 return; // Retain the head for the next scan.

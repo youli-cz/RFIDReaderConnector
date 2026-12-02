@@ -23,6 +23,8 @@ public class ImpinJReaderConnector {
 	private volatile ImpinjReader reader;
     // Accessed only under the connector lifecycle lock.
     private ImpinjReader pendingDisconnect;
+    // Octane 1.20 disconnect does not terminate its message handler thread.
+    private ImpinjReader reusableReader;
 
 	public String getIp() {
 		return this.ip;
@@ -44,7 +46,7 @@ public class ImpinJReaderConnector {
         this.listener = listener;
     }
 
-    // An explicit start also recovers a connected but stalled reader.
+    // An explicit start reconnects and reapplies configuration even if still connected.
     public synchronized void connectAndStart() throws Exception {
         startReader(this.ip, RFIDConstants.AntennaIDs);
     }
@@ -69,7 +71,10 @@ public class ImpinJReaderConnector {
         stopAndDisconnect();
         this.ip = address;
         this.ids = antennaIDs.clone();
-        final ImpinjReader candidate = createReader();
+        if (this.reusableReader == null) {
+            this.reusableReader = createReader();
+        }
+        final ImpinjReader candidate = this.reusableReader;
         this.reader = candidate;
         candidate.setConnectionLostListener(source -> {
             if (this.reader == source) {
